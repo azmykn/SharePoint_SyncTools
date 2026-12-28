@@ -40,7 +40,7 @@ def silence_trim_settings() -> dict:
         "min_silence_dur": float(s.get("trim_silence_min_duration", 2.0)),
         "margin_sec": float(s.get("trim_silence_margin_sec", 3.0)),
         "merge_gap_sec": float(s.get("trim_silence_merge_gap_sec", 120.0)),
-        "keep_backup": bool(s.get("trim_silence_keep_backup", True)),
+        "keep_backup": bool(s.get("trim_silence_keep_backup", False)),
     }
 
 
@@ -302,7 +302,7 @@ def trim_silence_edges(
                 "keeping original"
             )
             return True
-        if cfg.get("keep_backup", True):
+        if cfg.get("keep_backup", False):
             backup = untrimmed_backup_path(file_path)
             if not os.path.exists(backup):
                 shutil.copy2(file_path, backup)

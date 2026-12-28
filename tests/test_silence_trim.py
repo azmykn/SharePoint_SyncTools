@@ -193,6 +193,8 @@ class TestSilenceTrimIntegration(unittest.TestCase):
 
     def test_successful_trim_keeps_untrimmed_copy(self):
         logs = []
+        # Keeping the backup is opt-in now (default keep_backup=False).
+        settings = dict(self._settings(), keep_backup=True)
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "lecture.mp4")
             original = b"\x00\x00\x00\x18ftypisom" + b"O" * 4000
@@ -221,13 +223,57 @@ class TestSilenceTrimIntegration(unittest.TestCase):
             ), patch(
                 "sp_sync.sharepoint.silence_trim._is_valid_mp4", return_value=True
             ):
-                ok = trim_silence_edges(path, log=logs.append, settings=self._settings())
+                ok = trim_silence_edges(path, log=logs.append, settings=settings)
             self.assertTrue(ok)
             backup = untrimmed_backup_path(path)
             self.assertTrue(os.path.isfile(backup))
             self.assertEqual(open(backup, "rb").read(), original)
             self.assertEqual(open(path, "rb").read()[12:13], b"T")
             self.assertTrue(any("Kept untrimmed copy" in m for m in logs))
+            self.assertTrue(any("Silence trimmed; new duration 5557.0s" in m for m in logs))
+
+    def _run_successful_trim(self, path, logs, settings):
+        def fake_remux(cmd, **_k):
+            out = cmd[-1]
+            with open(out, "wb") as f:
+                f.write(b"\x00\x00\x00\x18ftypisom" + b"T" * 3000)
+            return type("R", (), {"returncode": 0, "stderr": "", "stdout": ""})()
+
+        with patch(
+            "sp_sync.sharepoint.silence_trim.resolve_ffmpeg_path", return_value="/usr/bin/ffmpeg"
+        ), patch(
+            "sp_sync.sharepoint.silence_trim._resolve_ffprobe_path", return_value="/usr/bin/ffprobe"
+        ), patch(
+            "sp_sync.sharepoint.silence_trim._ffprobe_duration_seconds", side_effect=[6500.0, 5557.0]
+        ), patch(
+            "sp_sync.sharepoint.silence_trim._run_silencedetect",
+            return_value=SAMPLE_STDERR + "silence_end: 6500.0\n",
+        ), patch(
+            "sp_sync.sharepoint.silence_trim.subprocess.run", side_effect=fake_remux
+        ), patch(
+            "sp_sync.sharepoint.silence_trim._is_valid_mp4", return_value=True
+        ):
+            return trim_silence_edges(path, log=logs.append, settings=settings)
+
+    def test_keep_backup_defaults_to_false(self):
+        from sp_sync.config import settings as settings_mod
+
+        self.assertIs(settings_mod.DEFAULTS["trim_silence_keep_backup"], False)
+        with patch("sp_sync.sharepoint.silence_trim.load_settings", return_value={}):
+            self.assertIs(silence_trim_settings()["keep_backup"], False)
+
+    def test_successful_trim_leaves_no_untrimmed_copy_by_default(self):
+        logs = []
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "lecture.mp4")
+            with open(path, "wb") as f:
+                f.write(b"\x00\x00\x00\x18ftypisom" + b"O" * 4000)
+            # settings without keep_backup -> default must be False
+            ok = self._run_successful_trim(path, logs, self._settings())
+            self.assertTrue(ok)
+            self.assertFalse(os.path.exists(untrimmed_backup_path(path)))
+            self.assertEqual(open(path, "rb").read()[12:13], b"T")
+            self.assertFalse(any(n.endswith(".untrimmed.mp4") for n in os.listdir(tmp)))
             self.assertTrue(any("Silence trimmed; new duration 5557.0s" in m for m in logs))
 
 

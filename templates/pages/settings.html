@@ -213,7 +213,7 @@
           </div>
           <div class="form-group full">
             <label class="checkbox-row">
-              <input type="checkbox" id="cfg-trim-keep-backup" {% if not app_settings or app_settings.trim_silence_keep_backup %}checked{% endif %}>
+              <input type="checkbox" id="cfg-trim-keep-backup" {% if app_settings and app_settings.trim_silence_keep_backup %}checked{% endif %}>
               <span data-i18n="setTrimKeepBackup">Keep .untrimmed.mp4 backup copy next to trimmed video</span>
             </label>
           </div>

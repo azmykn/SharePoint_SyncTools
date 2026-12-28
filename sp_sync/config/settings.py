@@ -26,7 +26,7 @@ DEFAULTS: dict[str, Any] = {
     "trim_silence_min_duration": 2.0,
     "trim_silence_margin_sec": 3.0,
     "trim_silence_merge_gap_sec": 120.0,
-    "trim_silence_keep_backup": True,
+    "trim_silence_keep_backup": False,
 }
 
 EDITABLE_SETTINGS_KEYS = (

@@ -2285,6 +2285,57 @@ def process_priority_redownloads(
     return downloaded_count
 
 
+# SharePoint top-level program/degree folders (the library root). If a guest-link
+# fallback accidentally lists the library root while syncing one course, these
+# must never be mirrored as subfolders inside that course folder.
+_PROGRAM_ROOT_MARKERS = (
+    "(PDBA-",
+    "(MACC-",
+    "(MIIN-",
+    "(DACC-",
+    "INSD)",
+    "DBUS",
+    "DBUC",
+    "ENMBA",
+    "عربى MBA",
+    "عربي MBA",
+)
+
+
+def _is_program_root_folder_name(name: str) -> bool:
+    """True for a SharePoint library-root program/degree folder name."""
+    n = " ".join(str(name or "").split())
+    if not n:
+        return False
+    return any(marker in n for marker in _PROGRAM_ROOT_MARKERS)
+
+
+def _disk_usage_probe_path(path: str) -> str:
+    """Nearest existing ancestor of ``path`` (for disk_usage without creating it)."""
+    probe = os.path.abspath(path or ".")
+    while probe and not os.path.isdir(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    return probe
+
+
+def _prune_empty_dirs(path: str) -> None:
+    """Remove ``path`` if it (recursively) contains no files; never touches files."""
+    try:
+        if not path or not os.path.isdir(path) or os.path.islink(path):
+            return
+        for name in os.listdir(path):
+            child = os.path.join(path, name)
+            if os.path.isdir(child) and not os.path.islink(child):
+                _prune_empty_dirs(child)
+        if not os.listdir(path):
+            os.rmdir(path)
+    except OSError:
+        pass
+
+
 def _sync_folder_recursive(
     session,
     page,
@@ -2304,21 +2355,70 @@ def _sync_folder_recursive(
     sync_ctx: Optional[Dict[str, Any]] = None,
 ):
     """Internal recursive folder sync (same listing stack as /sp/browse)."""
+    # Lazy directory creation: do NOT create download_dir up front. It is created
+    # only when a file is actually saved into it (ledger.plan_download), so empty
+    # subfolders are never left behind. Remember whether it existed beforehand so
+    # a folder created during this call can be pruned if it ends up empty.
+    existed_before = os.path.isdir(download_dir)
+    if not dry_run:
+        try:
+            _, _, free = shutil.disk_usage(_disk_usage_probe_path(download_dir))
+            if free < 2 * 1024 * 1024 * 1024:
+                log(f"⚠️ Warning: Low disk space! Only {free / (1024**3):.1f} GB remaining on target drive.")
+        except Exception:
+            pass
+
+    try:
+        return _sync_folder_recursive_inner(
+            session,
+            page,
+            sp_site_url,
+            folder_rel_url,
+            download_dir,
+            log,
+            sharing_link_url=sharing_link_url,
+            share_root_norm=share_root_norm,
+            allow_non_mp4=allow_non_mp4,
+            parent_item_id=parent_item_id,
+            cancel_event=cancel_event,
+            dry_run=dry_run,
+            stats=stats,
+            page_factory=page_factory,
+            sync_ctx=sync_ctx,
+        )
+    finally:
+        if not dry_run and not existed_before and os.path.isdir(download_dir):
+            before_prune = os.path.isdir(download_dir)
+            _prune_empty_dirs(download_dir)
+            if before_prune and not os.path.isdir(download_dir):
+                log(f"🧹 Removed empty folder (no files saved): {download_dir}")
+
+
+def _sync_folder_recursive_inner(
+    session,
+    page,
+    sp_site_url,
+    folder_rel_url,
+    download_dir,
+    log,
+    *,
+    sharing_link_url: Optional[str] = None,
+    share_root_norm: Optional[str] = None,
+    allow_non_mp4: bool = True,
+    parent_item_id: Optional[str] = None,
+    cancel_event: Optional[threading.Event] = None,
+    dry_run: bool = False,
+    stats: Optional[Dict[str, Any]] = None,
+    page_factory: Optional[Callable[[], Any]] = None,
+    sync_ctx: Optional[Dict[str, Any]] = None,
+):
+    """Body of the recursive folder sync (see ``_sync_folder_recursive``)."""
     from sp_sync.sharepoint.rest_folder_list import list_folder_children_rest
 
     if cancel_event and cancel_event.is_set():
         if stats is not None:
             stats["cancelled"] = True
         return 0
-
-    if not dry_run:
-        os.makedirs(download_dir, exist_ok=True)
-        try:
-            _, _, free = shutil.disk_usage(download_dir)
-            if free < 2 * 1024 * 1024 * 1024:
-                log(f"⚠️ Warning: Low disk space! Only {free / (1024**3):.1f} GB remaining on target drive.")
-        except Exception:
-            pass
 
     base_site = (sp_site_url or get_sp_site_url()).rstrip("/")
     share_for_list = (sharing_link_url or "").strip()
@@ -2559,6 +2659,16 @@ def _sync_folder_recursive(
             break
         folder_name = folder_row.get("name") or ""
         sub_rel_url = folder_row.get("rel_url") or ""
+        if _is_program_root_folder_name(folder_name) and not _is_program_root_folder_name(
+            os.path.basename(os.path.abspath(download_dir.rstrip("/\\")))
+        ):
+            log(
+                f"\n🛡️ Skipped top-level program folder '{folder_name}' "
+                "(looks like the SharePoint library root was listed instead of this course)"
+            )
+            if stats is not None:
+                stats["skipped"] = int(stats.get("skipped", 0)) + 1
+            continue
         safe_sub = _sanitize_dir_name(folder_name)
         sub_dir = os.path.join(download_dir, safe_sub)
         log(f"\n📁 {folder_name}")
