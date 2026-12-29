@@ -92,8 +92,14 @@ class TestSilenceTrimLogic(unittest.TestCase):
     def test_kept_duration_ratio(self):
         self.assertTrue(kept_duration_is_safe(0, 80, 100))
         self.assertTrue(kept_duration_is_safe(0, 80.0, 100.0, min_ratio=MIN_KEPT_RATIO))
-        self.assertFalse(kept_duration_is_safe(4243.0, 5159.0, 12879.4))
-        self.assertFalse(kept_duration_is_safe(0, 79.9, 100))
+        self.assertEqual(MIN_KEPT_RATIO, 0.03)
+        self.assertTrue(kept_duration_is_safe(4243.0, 5159.0, 12879.4))
+        self.assertTrue(kept_duration_is_safe(0, 432.0, 14400.0))
+        self.assertFalse(kept_duration_is_safe(0, 431.9, 14400.0))
+        self.assertTrue(kept_duration_is_safe(0, 60.0, 120.0))
+        self.assertFalse(kept_duration_is_safe(0, 59.9, 120.0))
+        self.assertFalse(kept_duration_is_safe(0, 30.0, 600.0))
+        self.assertTrue(kept_duration_is_safe(0, 30.0, 100.0))
 
     def test_untrimmed_backup_path(self):
         self.assertEqual(
@@ -162,18 +168,18 @@ class TestSilenceTrimIntegration(unittest.TestCase):
             self.assertTrue(any("keeping original" in m.lower() for m in logs))
             self.assertFalse(os.path.exists(untrimmed_backup_path(path)))
 
-    def test_keeps_full_file_when_window_under_80_percent(self):
+    def test_keeps_full_file_when_window_under_3_percent(self):
         logs = []
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "a.mp4")
             with open(path, "wb") as f:
                 f.write(b"\x00\x00\x00\x18ftypisom" + b"\x00" * 2000)
             before = open(path, "rb").read()
-            # Speech only in a short middle island: silence 0-4000 and 5000-10000.
+            # Speech only in a short middle island: silence 0-4000 and 4200-10000.
             stderr = (
                 "[silencedetect @ 0x1] silence_start: 0\n"
                 "[silencedetect @ 0x1] silence_end: 4000.0\n"
-                "[silencedetect @ 0x1] silence_start: 5000.0\n"
+                "[silencedetect @ 0x1] silence_start: 4200.0\n"
                 "[silencedetect @ 0x1] silence_end: 10000.0\n"
             )
             with patch(
@@ -190,6 +196,67 @@ class TestSilenceTrimIntegration(unittest.TestCase):
             self.assertEqual(open(path, "rb").read(), before)
             self.assertTrue(any("keeping full untrimmed file" in m.lower() for m in logs))
             self.assertFalse(os.path.exists(untrimmed_backup_path(path)))
+
+    def test_long_teams_recording_trimmed_but_near_empty_rejected(self):
+        duration = 14400.0
+        # (speech start, speech end, should trim)
+        cases = [
+            (2003.0, 7757.0, True),    # 5760s kept with margins: 60% removed
+            (2003.0, 2517.0, True),    # 520s kept: short lecture in a 4h recording
+            (4000.0, 4200.0, False),   # under 3% kept
+            (4000.0, 4020.0, False),   # under 60s kept
+        ]
+        for speech_start, speech_end, should_trim in cases:
+            with self.subTest(speech_start=speech_start, speech_end=speech_end):
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = os.path.join(tmp, "lecture.mp4")
+                    original = b"original recording"
+                    with open(path, "wb") as f:
+                        f.write(original)
+                    stderr = os.linesep.join([
+                        "[silencedetect @ 0x1] silence_start: 0",
+                        f"[silencedetect @ 0x1] silence_end: {speech_start}",
+                        f"[silencedetect @ 0x1] silence_start: {speech_end}",
+                        f"[silencedetect @ 0x1] silence_end: {duration}",
+                    ])
+                    expected = (speech_end + 3.0) - (speech_start - 3.0)
+
+                    def fake_remux(cmd, **_k):
+                        with open(cmd[-1], "wb") as f:
+                            f.write(b"T" * 3000)
+                        return type("R", (), {"returncode": 0, "stderr": "", "stdout": ""})()
+
+                    logs = []
+                    with patch(
+                        "sp_sync.sharepoint.silence_trim.resolve_ffmpeg_path", return_value="/usr/bin/ffmpeg"
+                    ), patch(
+                        "sp_sync.sharepoint.silence_trim._resolve_ffprobe_path", return_value="/usr/bin/ffprobe"
+                    ), patch(
+                        "sp_sync.sharepoint.silence_trim._ffprobe_duration_seconds",
+                        side_effect=[duration, expected],
+                    ), patch(
+                        "sp_sync.sharepoint.silence_trim._run_silencedetect",
+                        return_value=stderr,
+                    ), patch(
+                        "sp_sync.sharepoint.silence_trim.subprocess.run", side_effect=fake_remux
+                    ) as remux, patch(
+                        "sp_sync.sharepoint.silence_trim._is_valid_mp4", return_value=True
+                    ):
+                        ok = trim_silence_edges(path, log=logs.append, settings=self._settings())
+                    self.assertTrue(ok)
+                    with open(path, "rb") as f:
+                        result = f.read()
+                    if should_trim:
+                        remux.assert_called_once()
+                        cmd = remux.call_args[0][0]
+                        self.assertEqual(cmd[cmd.index("-ss") + 1], f"{speech_start - 3.0:.3f}")
+                        self.assertEqual(cmd[cmd.index("-t") + 1], f"{expected:.3f}")
+                        self.assertEqual(result, b"T" * 3000)
+                    else:
+                        remux.assert_not_called()
+                        self.assertEqual(result, original)
+                        self.assertTrue(any("keeping full untrimmed file" in m for m in logs))
+                    self.assertEqual(os.listdir(tmp), ["lecture.mp4"])
 
     def test_successful_trim_keeps_untrimmed_copy(self):
         logs = []

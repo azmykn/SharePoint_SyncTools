@@ -2,8 +2,9 @@
 
 Uses ffmpeg ``silencedetect`` only to find speech bounds. Silence in the middle of
 the lecture is never cut. The kept window is the first speech start through the
-last speech end, plus a short margin. If that window would be under 80% of the
-original duration, the full untrimmed file is kept instead.
+last speech end, plus a short margin. If that window would be under 3% of the
+original duration, or under 60 seconds for an original of at least 120 seconds,
+the full untrimmed file is kept instead.
 """
 
 from __future__ import annotations
@@ -28,8 +29,9 @@ LogFn = Callable[[str], None]
 _SILENCE_START_RE = re.compile(r"silence_start:\s*([0-9.]+)")
 _SILENCE_END_RE = re.compile(r"silence_end:\s*([0-9.]+)")
 
-# Refuse a trim that would discard more than 20% of the original duration.
-MIN_KEPT_RATIO = 0.80
+# Allow long recordings with mostly edge silence, but refuse near-empty outputs.
+MIN_KEPT_RATIO = 0.03
+MIN_KEPT_SECONDS = 60.0
 
 
 def silence_trim_settings() -> dict:
@@ -128,8 +130,10 @@ def longest_speech_region(
 def kept_duration_is_safe(
     start: float, end: float, duration: float, min_ratio: float = MIN_KEPT_RATIO
 ) -> bool:
-    """True when the kept window is at least ``min_ratio`` of the original duration."""
+    """True when the kept window meets the minimum duration and is at least ``min_ratio`` of the original duration."""
     if duration <= 0:
+        return False
+    if duration >= 120.0 and (end - start) < MIN_KEPT_SECONDS:
         return False
     return (end - start) >= (min_ratio * duration)
 
@@ -247,7 +251,7 @@ def trim_silence_edges(
         log(
             f"    ⚠️ Trim window {start:.1f}s–{end:.1f}s is {kept:.1f}s "
             f"({100.0 * kept / duration:.1f}% of {duration:.1f}s); "
-            f"keeping full untrimmed file (minimum {100 * MIN_KEPT_RATIO:.0f}%)"
+            f"keeping full untrimmed file (minimum {100 * MIN_KEPT_RATIO:.0f}%; at least {MIN_KEPT_SECONDS:.0f}s for originals >= 120s)"
         )
         return True
 
